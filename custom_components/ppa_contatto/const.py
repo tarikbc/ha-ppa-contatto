@@ -33,12 +33,8 @@ WEBSOCKET_HEALTH_CHECK_INTERVAL: Final = 10  # seconds
 # so this is a safety upper bound for "no frames at all".
 WEBSOCKET_STALE_TIMEOUT: Final = 60  # tightened from 90
 
-# Active client ping cadence. We send Socket.IO "2" pings to (a) keep NAT/firewall warm,
-# (b) actively probe half-open TCP — send() raises immediately on a dead socket.
-WEBSOCKET_CLIENT_PING_INTERVAL: Final = 25
-# How long we wait for the server's "3" pong after we send a "2" ping before we treat the
-# connection as dead. Catches "TCP alive but server hung" cases.
-WEBSOCKET_PONG_DEADLINE: Final = 5.0
+# How often the keepalive task checks whether the connection is due for recycling.
+WEBSOCKET_RECYCLE_CHECK_INTERVAL: Final = 25
 
 # Some clouds eject long-lived connections deterministically. We preempt that by recycling
 # our own connection every N hours with a graceful close — much smoother than waiting for
