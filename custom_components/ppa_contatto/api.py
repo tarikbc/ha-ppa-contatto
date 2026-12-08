@@ -29,12 +29,11 @@ from .const import (
     EVENT_REPLAY_RECENCY_S,
     REFRESH_TOKEN_URL,
     WEBSOCKET_AUTH_FAIL_THRESHOLD,
-    WEBSOCKET_CLIENT_PING_INTERVAL,
-    WEBSOCKET_PONG_DEADLINE,
     WEBSOCKET_PROACTIVE_RECYCLE,
     WEBSOCKET_RECONNECT_BASE,
     WEBSOCKET_RECONNECT_JITTER,
     WEBSOCKET_RECONNECT_MAX,
+    WEBSOCKET_RECYCLE_CHECK_INTERVAL,
     WEBSOCKET_STALE_TIMEOUT,
     WEBSOCKET_URL,
 )
@@ -88,11 +87,6 @@ class PPAContattoAPI:
         # counter only resets to zero on first frame — that's the only honest
         # "this connection is real" signal; bare TCP+TLS handshake isn't enough.
         self._first_frame_received: bool = False
-        # Active ping-pong tracking. After we send "2" we record the timestamp;
-        # any inbound frame (server pong "3" or anything else) clears it. If we've
-        # been waiting for a pong for longer than WEBSOCKET_PONG_DEADLINE, the
-        # watchdog declares the socket dead even if TCP says otherwise.
-        self._waiting_pong_since: float = 0.0
         # Last close diagnostics, for log + retry policy decisions.
         self._last_close_code: Optional[int] = None
         self._last_close_reason: Optional[str] = None
@@ -280,7 +274,6 @@ class PPAContattoAPI:
             self._websocket_last_connect_time = time.time()
             self._websocket_last_message_at = time.monotonic()
             self._first_frame_received = False
-            self._waiting_pong_since = 0.0
             self._last_close_code = None
             self._last_close_reason = None
 
@@ -312,8 +305,6 @@ class PPAContattoAPI:
             async for msg in self._websocket:
                 # Any frame proves the TCP connection is alive.
                 self._websocket_last_message_at = time.monotonic()
-                # Any frame also clears any pending pong wait.
-                self._waiting_pong_since = 0.0
 
                 # First frame post-connect = success. Reset reconnect counters.
                 if not self._first_frame_received:
@@ -351,6 +342,10 @@ class PPAContattoAPI:
                         self._last_close_code,
                     )
                     break
+            # "async for" ends silently on close frames, so record the code here.
+            if self._websocket is not None:
+                self._last_close_code = self._websocket.close_code
+                _LOGGER.debug("WebSocket listener ended (close_code=%s)", self._last_close_code)
         except Exception as err:
             _LOGGER.error("Error in WebSocket message listener: %s", err)
         finally:
@@ -431,37 +426,20 @@ class PPAContattoAPI:
             _LOGGER.error("Error processing device/status event: %s", err)
 
     async def _websocket_client_keepalive(self) -> None:
-        """Proactive ping + proactive recycle.
+        """Proactively recycle long-lived connections.
 
-        Three jobs:
-          1. Send a Socket.IO "2" ping every WEBSOCKET_CLIENT_PING_INTERVAL seconds. Acts
-             as both a NAT keepalive and an active liveness probe (send() on a dead socket
-             raises immediately).
-          2. Track whether the corresponding "3" pong arrives within WEBSOCKET_PONG_DEADLINE.
-             If not, the socket is "TCP alive but server hung" — declare dead.
-          3. Proactively recycle the connection every WEBSOCKET_PROACTIVE_RECYCLE seconds.
-             Some clouds evict long-lived connections deterministically; we'd rather take
-             the brief gap on our schedule (seconds, with immediate replay catch-up) than
-             have it land in the middle of a gate event.
+        The client does not send pings: in Engine.IO v4 the server drives the heartbeat
+        ("2") and the client only answers ("3"). A silent socket is caught by the
+        watchdog through ``websocket_is_stale``.
+
+        Some clouds evict long-lived connections deterministically; we'd rather take
+        the brief gap on our schedule (seconds, with immediate replay catch-up) than
+        have it land in the middle of a gate event.
         """
         try:
             while self._websocket_connected and self._websocket and not self._websocket.closed:
-                await asyncio.sleep(WEBSOCKET_CLIENT_PING_INTERVAL)
+                await asyncio.sleep(WEBSOCKET_RECYCLE_CHECK_INTERVAL)
                 if not (self._websocket and not self._websocket.closed):
-                    break
-
-                # Pong-deadline check. If we already had a ping in flight and no inbound
-                # frame cleared it, the listener will have updated _waiting_pong_since.
-                # If that's been more than PONG_DEADLINE, declare dead.
-                if (
-                    self._waiting_pong_since > 0
-                    and (time.monotonic() - self._waiting_pong_since) > WEBSOCKET_PONG_DEADLINE
-                ):
-                    _LOGGER.warning(
-                        "WebSocket pong not received within %.1fs — declaring socket dead",
-                        WEBSOCKET_PONG_DEADLINE,
-                    )
-                    self._websocket_connected = False
                     break
 
                 # Proactive recycle.
@@ -471,17 +449,6 @@ class PPAContattoAPI:
                         "WebSocket reached %.0fs uptime — proactively recycling to preempt " "server-side eviction",
                         connection_age,
                     )
-                    self._websocket_connected = False
-                    break
-
-                # Send the ping.
-                try:
-                    if self._websocket_namespace_connected:
-                        await self._websocket.send_str("2")
-                        if self._waiting_pong_since == 0:
-                            self._waiting_pong_since = time.monotonic()
-                except Exception as err:  # noqa: BLE001
-                    _LOGGER.warning("WebSocket client ping failed (socket is likely dead): %s", err)
                     self._websocket_connected = False
                     break
         except asyncio.CancelledError:
@@ -620,6 +587,8 @@ class PPAContattoAPI:
             # Reset the handshake-fail counter so we don't refresh on every attempt.
             self._consecutive_handshake_fails = 0
 
+        # Close the dropped socket and its ClientSession before opening new ones.
+        await self._cleanup_websocket()
         return await self.start_websocket()
 
     async def _make_authenticated_request(self, method: str, url: str, **kwargs) -> Dict[str, Any]:
