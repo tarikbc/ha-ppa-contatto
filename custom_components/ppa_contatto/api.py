@@ -689,7 +689,7 @@ class PPAContattoAPI:
         try:
             timeout = aiohttp.ClientTimeout(total=API_TIMEOUT, connect=CONNECTION_TIMEOUT)
             async with self.session.request(method, url, headers=headers, timeout=timeout, **kwargs) as response:
-                if response.status != 200:
+                if not 200 <= response.status < 300:
                     error_text = await response.text()
 
                     # Check if this is a token expiration error (401, 400, or 500 with JWT expired)
@@ -703,7 +703,7 @@ class PPAContattoAPI:
                             async with self.session.request(
                                 method, url, headers=headers, timeout=timeout, **kwargs
                             ) as retry_response:
-                                if retry_response.status == 200:
+                                if 200 <= retry_response.status < 300:
                                     return await retry_response.text()
 
                                 error_text = await retry_response.text()
